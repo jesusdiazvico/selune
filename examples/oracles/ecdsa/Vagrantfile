@@ -1,0 +1,76 @@
+# frozen_string_literal: true
+
+Vagrant.configure("2") do |config|
+  config.vm.box = "bento/ubuntu-26.04"
+  config.vm.box_version = "202606.01.0"
+  config.vm.hostname = "selune-ecdsa"
+
+  config.vm.provider "libvirt" do |vm|
+    # This Ubuntu image boots via UEFI. Ubuntu 26.04 ships this ROM in ovmf-generic.
+    vm.loader = "/usr/share/ovmf/OVMF.fd"
+    # Override Bento's software emulation for the native benchmarks.
+    vm.driver = "kvm"
+    vm.cpu_mode = "host-passthrough"
+    vm.cpus = 4
+    vm.memory = 6144
+  end
+
+  # Keep the relative paths in moon.work and the native assembly symlinks.
+  # Build on the guest filesystem, without copying host caches or SSH keys.
+  config.vm.synced_folder ".", "/vagrant", disabled: true
+  config.vm.synced_folder File.expand_path("../../..", __dir__), "/home/vagrant/selune",
+    type: "rsync", rsync__args: %w[
+      --archive --safe-links --delete
+      --exclude=.vagrant/ --exclude=_build/ --exclude=.mooncakes/
+      --exclude=node_modules/ --exclude=ecdsa_oracle
+      --include=/toolchain.lock
+      --include=/bin/ --include=/bin/selune
+      --include=/scripts/ --include=/scripts/install-locked-tools.sh
+      --include=/examples/ --include=/examples/oracles/ --include=/examples/oracles/ecdsa/***
+      --include=/libs/ --include=/libs/crypto_*/*** --include=/libs/protocol_vocab/***
+      --include=/libs/silverfire_ct/***
+      --include=/vendor/ --include=/vendor/moonbitlang_x/***
+      --include=/proofs/ --include=/proofs/crypto/***
+      --exclude=*
+    ]
+
+  config.vm.provision "shell", inline: <<~'BASH'
+    #!/usr/bin/env bash
+    set -euo pipefail
+    . /etc/os-release
+    test "$ID" = ubuntu && test "$VERSION_ID" = 26.04 || {
+      echo "Expected Ubuntu 26.04, found $PRETTY_NAME" >&2
+      exit 1
+    }
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update
+    apt-get install -y --no-install-recommends \
+      base-files ca-certificates curl unzip git rsync jq \
+      build-essential clang binutils pkg-config nodejs \
+      libssl-dev libgcrypt20-dev nettle-dev libgmp-dev libsecp256k1-dev
+  BASH
+
+  config.vm.provision "shell", privileged: false, inline: <<~'BASH'
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd "$HOME/selune"
+    # A new lock gets a new prefix. A retry can reuse completed downloads.
+    prefix="$HOME/.local/selune/$(sha256sum toolchain.lock | cut -d' ' -f1)"
+    for tool in moonbit z3 cvc5; do
+      binary="$prefix/bin/$tool"
+      if [[ "$tool" == moonbit ]]; then binary="$prefix/moon/bin/moon"; fi
+      if [[ ! -x "$binary" ]]; then
+        bash scripts/install-locked-tools.sh "$prefix" "$tool"
+      fi
+    done
+    cat > "$HOME/selune-env" <<EOF
+    export MOON_HOME="$prefix/moon"
+    export PATH="$prefix/moon/bin:$prefix/bin:\$PATH"
+    EOF
+    source "$HOME/selune-env"
+    moon version --all
+    node --version
+    cd examples/oracles/ecdsa/reference
+    moon test --frozen --deny-warn --release --target native frozen_corpus_test.mbt
+  BASH
+end
